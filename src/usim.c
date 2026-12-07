@@ -98,14 +98,39 @@ static int close_channel(struct usim *sim)
     return 0;
 }
 
+static int select_mf(struct usim *sim)
+{
+    unsigned char command[] = {0, 0xa4, 0, 0, 2, 0x3f, 0};
+    unsigned char answer[256];
+    size_t length = sizeof(answer);
+    int status;
+    if (!usim_transmit(sim, command, sizeof(command), answer, &length)) {
+        status = (answer[length - 2] << 8) | answer[length - 1];
+        if (status == 0x9000 || (status & 0xff00) == 0x6100 ||
+            (status & 0xff00) == 0x9f00) return 0;
+        if (status != 0x6b00 && status != 0x6a86 && status != 0x6700) return -1;
+    }
+    command[3] = 0x0c;
+    length = sizeof(answer);
+    if (usim_transmit(sim, command, sizeof(command), answer, &length)) return -1;
+    status = (answer[length - 2] << 8) | answer[length - 1];
+    return status == 0x9000 || (status & 0xff00) == 0x6100 ||
+           (status & 0xff00) == 0x9f00 ? 0 : -1;
+}
+
 int usim_next(struct usim *sim)
 {
-    static const unsigned char select_mf[] = {0, 0xa4, 0, 0, 2, 0x3f, 0};
-    unsigned char response[256];
     char result[1024], *p, *end;
-    int tries, candidate;
-    size_t length;
+    int tries, candidate, current = sim->candidate, had_channel = sim->channel;
     (void)close_channel(sim);
+    if (had_channel && current >= 0 && !(sim->basic_visited & (1 << current))) {
+        sim->basic_visited |= 1 << current;
+        sim->legacy_zsim = 0;
+        if (!select_mf(sim)) {
+            sim->aka_failed = 0;
+            return 0;
+        }
+    }
     for (tries = 0; tries < 8; tries++) {
         candidate = (sim->candidate + 1) % 8;
         sim->candidate = candidate;
@@ -113,37 +138,61 @@ int usim_next(struct usim *sim)
         sim->visited |= 1 << candidate;
         sim->mode = candidate / 2 + 1;
         sim->transport = candidate % 2 ? AT_TRANSPORT_WEB : AT_TRANSPORT_INTERNAL;
+        sim->legacy_zsim = 0;
+#ifdef USIM_DEBUG
+        {
+            char dbg[72];
+            int dn = snprintf(dbg, sizeof(dbg), "USIM try cand=%d mode=%d transport=%d\n",
+                              candidate, sim->mode, (int)sim->transport);
+            if (dn > 0) (void)write(STDERR_FILENO, dbg, (size_t)dn);
+        }
+#endif
         if (at_http_command_on(sim->at, sim->transport, "AT", result, sizeof(result)) || !terminal_ok(result)) continue;
-        if (sim->mode <= 2) {
-            if (sim->ccho_uncertain) continue;
+        /* F32 Pro / U10L 的固件不支持 CCHO：此时不放弃 ZSIM，改用基本通道继续 */
+        if (sim->mode <= 2 && !sim->ccho_uncertain) {
             if (at_http_command_on(sim->at, sim->transport, "AT+CCHO=\"A0000000871002\"", result, sizeof(result))) {
                 sim->ccho_uncertain = 1;
-                continue;
-            }
-            if (!terminal_ok(result)) continue;
-            p = result;
-            while (*p) {
-                while (*p == '\r' || *p == '\n' || *p == ' ') p++;
-                if (!strncmp(p, "+CCHO:", 6)) p += 6;
-                while (*p == ' ' || *p == '\t') p++;
-                if (*p >= '0' && *p <= '9') {
-                    long channel = strtol(p, &end, 10);
-                    while (*end == ' ') end++;
-                    if ((*end == '\r' || *end == '\n' || !*end) && channel >= 1 && channel <= 3) {
-                        sim->channel = (int)channel; break;
+            } else if (terminal_ok(result)) {
+                p = result;
+                while (*p) {
+                    while (*p == '\r' || *p == '\n' || *p == ' ') p++;
+                    if (!strncmp(p, "+CCHO:", 6)) p += 6;
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (*p >= '0' && *p <= '9') {
+                        long channel = strtol(p, &end, 10);
+                        while (*end == ' ') end++;
+                        if ((*end == '\r' || *end == '\n' || !*end) && channel >= 1 && channel <= 3) {
+                            sim->channel = (int)channel; break;
+                        }
                     }
+                    while (*p && *p != '\n') p++;
+                    if (*p) p++;
                 }
-                while (*p && *p != '\n') p++;
-                if (*p) p++;
+                if (!sim->channel) sim->ccho_uncertain = 1;
             }
-            if (!sim->channel) { sim->ccho_uncertain = 1; continue; }
         }
-        length = sizeof(response);
-        if (!usim_transmit(sim, select_mf, sizeof(select_mf), response, &length)) {
-            sim->aka_failed = 0;
-            return 0;
+        if (sim->channel) sim->legacy_zsim = 1;
+        if (select_mf(sim)) {
+            if (sim->channel) {
+                sim->legacy_zsim = 0;
+                if (!select_mf(sim)) goto selected;
+                (void)close_channel(sim);
+                sim->basic_visited |= 1 << candidate;
+                if (!select_mf(sim)) goto selected;
+            }
+            continue;
         }
-        (void)close_channel(sim);
+selected:
+#ifdef USIM_DEBUG
+        {
+            char dbg[72];
+            int dn = snprintf(dbg, sizeof(dbg), "USIM select MF ok mode=%d channel=%d\n",
+                              sim->mode, sim->channel);
+            if (dn > 0) (void)write(STDERR_FILENO, dbg, (size_t)dn);
+        }
+#endif
+        sim->aka_failed = 0;
+        return 0;
     }
     sim->mode = 0;
     return -1;
@@ -164,6 +213,7 @@ int usim_registered(struct usim *sim)
 {
     sim->preferred = sim->candidate + 1;
     sim->visited = 1 << sim->candidate;
+    sim->basic_visited = 0;
     return save_state(sim);
 }
 
@@ -204,7 +254,8 @@ int usim_transmit(struct usim *sim, const unsigned char *apdu, size_t len,
     *response_len = 0;
     if (sim->mode < 1 || sim->mode > 4 || len < 4 || len > 255 || (apdu[0] & 0x43)) return -1;
     memcpy(data, apdu, len);
-    if (sim->mode <= 2) data[0] |= (unsigned char)sim->channel;
+    /* The SELECT probe chooses how this firmware carries the logical channel. */
+    if (sim->mode > 2 || sim->legacy_zsim) data[0] |= (unsigned char)sim->channel;
     if (len == 39 && data[1] == 0x88 && data[2] == 0 && data[3] == 0x81 &&
         data[4] == 34 && data[5] == 16 && data[22] == 16) data[len++] = 0;
     if (data[1] == 0x88) {
@@ -216,12 +267,20 @@ int usim_transmit(struct usim *sim, const unsigned char *apdu, size_t len,
         hex[i * 2] = digits[data[i] >> 4]; hex[i * 2 + 1] = digits[data[i] & 15];
     }
     hex[len * 2] = 0;
-    if (sim->mode == 1) snprintf(command, sizeof(command), "AT+ZSIM=%u,%s,0", (unsigned int)(len * 2), hex);
-    else if (sim->mode == 2) snprintf(command, sizeof(command), "AT+ZSIM=%u,\"%s\",0", (unsigned int)(len * 2), hex);
+    if (sim->mode == 1) snprintf(command, sizeof(command), "AT+ZSIM=%u,%s,%d", (unsigned int)(len * 2), hex, sim->legacy_zsim ? 0 : sim->channel);
+    else if (sim->mode == 2) snprintf(command, sizeof(command), "AT+ZSIM=%u,\"%s\",%d", (unsigned int)(len * 2), hex, sim->legacy_zsim ? 0 : sim->channel);
     else if (sim->mode == 3) snprintf(command, sizeof(command), "AT+CSIM=%u,%s", (unsigned int)(len * 2), hex);
     else snprintf(command, sizeof(command), "AT+CSIM=%u,\"%s\"", (unsigned int)(len * 2), hex);
     if (data[1] == 0x88) sim->aka_failed = 1;
     if (at_http_command_on(sim->at, sim->transport, command, result, sizeof(result))) {
+#ifdef USIM_DEBUG
+        {
+            char dbg[192];
+            int dn = snprintf(dbg, sizeof(dbg), "USIM cmd fail mode=%d result=[%.120s]\n",
+                              sim->mode, result);
+            if (dn > 0) (void)write(STDERR_FILENO, dbg, (size_t)dn);
+        }
+#endif
         if (data[1] == 0x88) (void)write(STDERR_FILENO, "SIM AUTH AT transport failed.\n", 30);
         return -1;
     }
@@ -255,7 +314,8 @@ int usim_transmit(struct usim *sim, const unsigned char *apdu, size_t len,
     if (*p == '"') p++;
     if (*p == ',') {
         sequence = strtol(p + 1, &end, 10);
-        if (end == p + 1 || sequence != 0) return -1;
+        /* 固件可能回 0，也可能回显请求的逻辑通道号；两者都接受 */
+        if (end == p + 1 || (sequence != 0 && sequence != sim->channel)) return -1;
         p = end;
     }
     if (*p && *p != '\r' && *p != '\n') return -1;

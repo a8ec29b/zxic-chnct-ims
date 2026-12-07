@@ -2,11 +2,14 @@
 set -e
 
 dir=/mnt/userdata/zxct-ims-start
+smsims=/mnt/userdata/smsims
 current=$(nv get path_sh)
 [ -x /mnt/userdata/zxct-ims ] || [ -f /mnt/userdata/zxct-ims.gz ]
-mkdir -p "$dir" /tmp/zxct-ims-autostart
-cp "$(dirname "$0")/webui.sh" "$dir/webui.sh"
-cp "$(dirname "$0")/webui.js" "$dir/webui.js"
+mkdir -p "$dir"
+(umask 077; mkdir -p "$smsims")
+cp "$(dirname "$0")/start.sh" "$dir/start.sh.next"
+chmod 700 "$dir/start.sh.next"
+mv "$dir/start.sh.next" "$dir/start.sh"
 if [ "$current" = /sbin ] || [ "$current" = "$dir" ]; then
     cp "$(dirname "$0")/global.sh" "$dir/global.sh.next"
     chmod 700 "$dir/global.sh.next"
@@ -26,6 +29,31 @@ if [ "$(nv get need_support_sms)" = no ]; then
     nv set need_support_sms=yes
     [ "$(nv get need_support_sms)" = yes ]
 fi
+# Some firmware versions read the device SMS quota from this key with no default.
+if grep -q sms_nv_capability /lib/libzte_pbm.so 2>/dev/null &&
+   capacity=$(nv get sms_nv_capability); then
+    case "$capacity" in
+        ''|0)
+            nv set sms_nv_capability=100
+            [ "$(nv get sms_nv_capability)" = 100 ]
+            echo "Restored the device SMS capacity to 100."
+            ;;
+    esac
+fi
 nv save
 sync
+if [ -f /tmp/zxct-ims-index.html ]; then
+    (
+        if [ -f /mnt/userdata/zxct-ims.gz ]; then
+            repair_dir=/tmp/zxct-ims-repair.$$
+            (umask 077; mkdir "$repair_dir") || exit 1
+            repair=$repair_dir/zxct-ims
+            trap 'rm -f "$repair"; rmdir "$repair_dir"' 0
+            gunzip -c /mnt/userdata/zxct-ims.gz > "$repair" && chmod 700 "$repair" || exit 1
+        else
+            repair=/mnt/userdata/zxct-ims
+        fi
+        "$repair" --restore-vendor-web
+    ) || exit 1
+fi
 echo "Startup entry installed; it will run after the next reboot."

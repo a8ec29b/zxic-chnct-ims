@@ -1,4 +1,5 @@
 #include "ims_app.h"
+#include "operator_plmn.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -44,7 +45,7 @@ int main(void)
 {
     struct at_http at = {0};
     char password[8] = "test";
-    reply = "460001234567890\r\nOK\r\n";
+    reply = "460201234567890\r\nOK\r\n";
     assert(ims_app_run(&at, password, start, NULL) == IMS_APP_UNSUPPORTED_OPERATOR);
     assert(calls == 2 && starts == 0 && !password[0]);
     strcpy(password, "test");

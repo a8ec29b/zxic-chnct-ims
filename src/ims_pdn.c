@@ -8,7 +8,7 @@
 #include <unistd.h>
 
 static time_t next_activation, activation_started;
-static int activation_queue = -1, activation_event;
+static int activation_queue = -1;
 
 static time_t uptime_seconds(void)
 {
@@ -16,29 +16,65 @@ static time_t uptime_seconds(void)
     return clock_gettime(CLOCK_MONOTONIC, &ts) ? -1 : ts.tv_sec;
 }
 
+/* 记录 PDP 探测/激活失败时的 AT 原始回复，定位开机阶段失败原因 */
+static void pdn_log(const char *tag, const char *text)
+{
+    char clean[128], line[256];
+    struct tm tmv;
+    time_t now = time(NULL);
+    size_t i, j = 0;
+    int n;
+
+    if (!text) text = "";
+    for (i = 0; text[i] && j + 1 < sizeof(clean); i++) {
+        char c = text[i];
+        if (c == '\r' || c == '\n') c = ' ';
+        clean[j++] = c;
+    }
+    clean[j] = 0;
+    localtime_r(&now, &tmv);
+    n = snprintf(line, sizeof(line), "%02d:%02d:%02d %s [%s]\n",
+                 tmv.tm_hour, tmv.tm_min, tmv.tm_sec, tag, clean);
+    if (n > 0) {
+        if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
+        (void)write(STDERR_FILENO, line, (size_t)n);
+    }
+}
+
 void ims_pdn_cleanup(void)
 {
     if (activation_queue >= 0) ims_activate_end(activation_queue);
     activation_queue = -1;
-    activation_event = 0;
 }
 
 static int discover(struct at_http *at, struct ims_pdn_info *info)
 {
-    char states[2048], response[4096], command[32];
-    int cid, active, recognized = 0;
-    if (at_http_command(at, "AT+CGACT?", states, sizeof(states))) return -1;
-    if (!strstr(states, "+CGACT:") || !strstr(states, "OK")) return -1;
+    char states[2048] = "", response[4096], command[32];
+    int cid, active, recognized = 0, incomplete = 0;
+    if (at_http_command(at, "AT+CGACT?", states, sizeof(states))) {
+        pdn_log("CGACT? failed", states);
+        return -1;
+    }
+    if (!strstr(states, "+CGACT:") || !strstr(states, "OK")) {
+        pdn_log("CGACT? bad reply", states);
+        return -1;
+    }
     for (cid = 1; cid <= 8; cid++) {
         active = modem_context_active(states, cid);
         if (active >= 0) recognized = 1;
         if (active != 1) continue;
+        response[0] = 0;
         snprintf(command, sizeof(command), "AT+CGCONTRDP=%d", cid);
-        if (at_http_command(at, command, response, sizeof(response))) return -1;
+        if (at_http_command(at, command, response, sizeof(response))) {
+            pdn_log("CGCONTRDP failed", response);
+            at->failed = 0; /* CGACT succeeded; this detail query is optional. */
+            incomplete = 1;
+            continue;
+        }
         if (!modem_ims_pdn(response, cid, info)) return 0;
-        if (modem_context_is_ims(response, cid) != 0) return -1;
+        if (modem_context_is_ims(response, cid) != 0) incomplete = 1;
     }
-    return recognized ? 1 : -1;
+    return recognized && !incomplete ? 1 : -1;
 }
 
 static int activate_web(struct at_http *at, struct ims_pdn_info *info)
@@ -54,37 +90,44 @@ int ims_pdn_acquire(struct at_http *at, struct ims_pdn_info *info)
     int i, response, rc = discover(at, info);
     time_t now = uptime_seconds();
     if (now < 0) return -1;
+    if (rc == 0) {
+        ims_pdn_cleanup();
+        return 0;
+    }
     if (activation_queue < 0) {
-        if (rc <= 0) return rc;
+        if (rc < 0) return rc;
         if (now < next_activation) return -1;
-        next_activation = now + 60;
+        /* 开机阶段模组常未就绪，失败后 20 秒即可再试，缩短注册等待 */
+        next_activation = now + 20;
         activation_queue = ims_activate_begin();
         if (activation_queue < 0) return activate_web(at, info);
         activation_started = now;
-        activation_event = 0;
     }
     for (i = 0; i < 20; i++) {
         now = uptime_seconds();
         if (now < 0) return -1;
         if (now - activation_started >= 90) {
             ims_pdn_cleanup();
-            return activate_web(at, info);
+            return rc > 0 ? activate_web(at, info) : rc;
         }
         response = ims_activate_poll(activation_queue);
-        if (response == 2) activation_event = 1;
-        else if (response != 0) {
+        if (response < 0) {
+            char code[32];
+            snprintf(code, sizeof(code), "code=%d", response);
+            pdn_log("ZPDPACT result", code);
             ims_pdn_cleanup();
-            if (response < 0) return activate_web(at, info);
-            return discover(at, info) == 0 ? 0 : -1;
+            rc = discover(at, info);
+            if (rc > 0) return activate_web(at, info);
+            return rc == 0 ? 0 : -1;
         }
         rc = discover(at, info);
-        if (rc < 0) return -1;
-        if (rc == 0 && activation_event) {
+        if (rc == 0) {
             ims_pdn_cleanup();
             return 0;
         }
         if (i != 19) sleep(1);
     }
+    /* Keep listening to the same private queue across calls until it expires. */
     return -1;
 }
 
