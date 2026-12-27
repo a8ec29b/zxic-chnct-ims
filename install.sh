@@ -16,11 +16,11 @@ if [ "$("$adb" get-state)" != device ]; then
     exit 1
 fi
 
-"$adb" push "$program" /mnt/userdata/zxct-ims.gz
 "$adb" shell 'mkdir -p /tmp/zxct-deploy'
 for file in global.sh hook.sh start.sh install-autostart.sh; do
     "$adb" push "$root/deploy/$file" "/tmp/zxct-deploy/$file"
 done
+"$adb" push "$program" /mnt/userdata/zxct-ims.gz.next
 "$adb" shell 'sh /tmp/zxct-deploy/install-autostart.sh'
 echo '安装完成。重启设备后程序将自动启动，重启会短暂断网。'
 printf '现在重启设备？[y/N] '

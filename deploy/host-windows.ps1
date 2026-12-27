@@ -17,11 +17,11 @@ try {
         $program = Join-Path $Root 'zxct-ims.gz'
         if (-not (Test-Path -LiteralPath $program)) { $program = Join-Path $Root 'build\zxct-ims.arm.gz' }
         if (-not (Test-Path -LiteralPath $program)) { throw '找不到程序文件，请使用完整的部署包或先构建程序。' }
-        Invoke-Adb push $program /mnt/userdata/zxct-ims.gz
         Invoke-Adb shell 'mkdir -p /tmp/zxct-deploy'
         foreach ($file in @('global.sh', 'hook.sh', 'start.sh', 'install-autostart.sh')) {
             Invoke-Adb push (Join-Path $PSScriptRoot $file) "/tmp/zxct-deploy/$file"
         }
+        Invoke-Adb push $program /mnt/userdata/zxct-ims.gz.next
         Invoke-Adb shell 'sh /tmp/zxct-deploy/install-autostart.sh'
         Write-Host '安装完成。重启设备后程序将自动启动，重启会短暂断网。'
         $answer = Read-Host '现在重启设备？[y/N]'

@@ -4,7 +4,30 @@ set -e
 dir=/mnt/userdata/zxct-ims-start
 smsims=/mnt/userdata/smsims
 current=$(nv get path_sh)
-[ -x /mnt/userdata/zxct-ims ] || [ -f /mnt/userdata/zxct-ims.gz ]
+program=/mnt/userdata/zxct-ims
+archive=$program.gz
+trap 'rm -f "$archive.next" "$program.next"' 0
+tmp_path=$(cd -P /tmp && pwd -P)
+tmp_mount_options=$(awk -v path="$tmp_path" '
+    ($2 == "/" || $2 == path || index(path, $2 "/") == 1) && length($2) >= length(mountpoint) {
+        mountpoint = $2
+        options = $4
+    }
+    END { print options }
+' /proc/mounts)
+case ",$tmp_mount_options," in
+    *,noexec,*)
+        gunzip -c < "$archive.next" > "$program.next"
+        chmod 700 "$program.next"
+        mv "$program.next" "$program"
+        rm -f "$archive.next" "$archive"
+        echo "/tmp is mounted noexec. Installed the executable at $program."
+        ;;
+    *)
+        mv "$archive.next" "$archive"
+        rm -f "$program"
+        ;;
+esac
 mkdir -p "$dir"
 (umask 077; mkdir -p "$smsims")
 cp "$(dirname "$0")/start.sh" "$dir/start.sh.next"
@@ -44,14 +67,14 @@ nv save
 sync
 if [ -f /tmp/zxct-ims-index.html ]; then
     (
-        if [ -f /mnt/userdata/zxct-ims.gz ]; then
+        if [ -f "$archive" ]; then
             repair_dir=/tmp/zxct-ims-repair.$$
             (umask 077; mkdir "$repair_dir") || exit 1
             repair=$repair_dir/zxct-ims
             trap 'rm -f "$repair"; rmdir "$repair_dir"' 0
-            gunzip -c /mnt/userdata/zxct-ims.gz > "$repair" && chmod 700 "$repair" || exit 1
+            gunzip -c "$archive" > "$repair" && chmod 700 "$repair" || exit 1
         else
-            repair=/mnt/userdata/zxct-ims
+            repair=$program
         fi
         "$repair" --restore-vendor-web
     ) || exit 1

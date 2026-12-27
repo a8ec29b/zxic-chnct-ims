@@ -35,6 +35,7 @@ if [ "$legacy" -ef /etc_ro/web/index.html ]; then
 fi
 rm -f "$legacy" "$dir/webui.sh" "$dir/webui.js" "$dir/global.sh" "$dir/start.sh"
 rm -f /mnt/userdata/zxct-ims.gz /mnt/userdata/zxct-ims /tmp/zxct-ims /tmp/zxct-ims.next
+rm -f /mnt/userdata/zxct-ims.gz.next /mnt/userdata/zxct-ims.next
 if [ "$pid" -le 1 ] || [ ! -f /tmp/zxct-ims.pid ] || ! kill -0 "$pid" 2>/dev/null; then
     rm -f "$dir/aka.state" "$dir/aka.state.tmp" /tmp/zxct-ims.status /tmp/zxct-ims.pid
     rmdir "$dir" 2>/dev/null || :
