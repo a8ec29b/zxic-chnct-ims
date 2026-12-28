@@ -61,43 +61,43 @@
     }
     function installSms() {
         if (!require.defined('service')) return false;
-        require(['service'], function (svc) {
-            if (!svc || typeof svc.sendSMS !== 'function' || svc.__imsSendPatched) return;
-            var vendorSend = svc.sendSMS;
-            svc.__imsSendPatched = true;
-            svc.sendSMS = function (opts, ok, fail) {
-                var args = arguments, self = this;
-                function stop() {
-                    var cb = fail || ok;
-                    if (cb) cb({errorType: 'sendFail', errorText: 'send_fail_try_again'});
-                }
-                function authorize() { login('发送 IMS 短信', send, stop); }
-                function send() {
-                    var body = 'number=' + encodeURIComponent(opts.number) + '&text=' + encodeURIComponent(opts.message);
-                    call('POST', '/send', body, function (code, res) {
-                        if (code === 401) { token = ''; authorize(); return; }
-                        if (code === 409 && res && res.error === 'not_registered') { vendorSend.apply(self, args); return; }
-                        if (code !== 200 || !res || !res.id) { stop(); return; }
-                        var until = Date.now() + (res.segments || 1) * 95000;
-                        function poll() {
-                            if (Date.now() > until) { stop(); return; }
-                            call('GET', '/send/' + res.id, null, function (status, r) {
-                                if (status === 401 || (r && r.state === 'failed')) stop();
-                                else if (r && r.state === 'sent') { if (ok) ok({result: 'success'}); }
-                                else setTimeout(poll, 500);
-                            });
-                        }
-                        setTimeout(poll, 500);
-                    });
-                }
-                if (!opts || !opts.number || !opts.message) return vendorSend.apply(self, args);
-                call('GET', '/status', null, function (code, st) {
-                    if (code !== 200 || !st || !st.use_ims) vendorSend.apply(self, args);
-                    else if (Date.now() < tokenExpires) send();
-                    else authorize();
+        // Read the loaded module without processing pending anonymous AMD definitions.
+        var svc = require('service');
+        if (!svc || typeof svc.sendSMS !== 'function' || svc.__imsSendPatched) return true;
+        var vendorSend = svc.sendSMS;
+        svc.__imsSendPatched = true;
+        svc.sendSMS = function (opts, ok, fail) {
+            var args = arguments, self = this;
+            function stop() {
+                var cb = fail || ok;
+                if (cb) cb({errorType: 'sendFail', errorText: 'send_fail_try_again'});
+            }
+            function authorize() { login('发送 IMS 短信', send, stop); }
+            function send() {
+                var body = 'number=' + encodeURIComponent(opts.number) + '&text=' + encodeURIComponent(opts.message);
+                call('POST', '/send', body, function (code, res) {
+                    if (code === 401) { token = ''; authorize(); return; }
+                    if (code === 409 && res && res.error === 'not_registered') { vendorSend.apply(self, args); return; }
+                    if (code !== 200 || !res || !res.id) { stop(); return; }
+                    var until = Date.now() + (res.segments || 1) * 95000;
+                    function poll() {
+                        if (Date.now() > until) { stop(); return; }
+                        call('GET', '/send/' + res.id, null, function (status, r) {
+                            if (status === 401 || (r && r.state === 'failed')) stop();
+                            else if (r && r.state === 'sent') { if (ok) ok({result: 'success'}); }
+                            else setTimeout(poll, 500);
+                        });
+                    }
+                    setTimeout(poll, 500);
                 });
-            };
-        }, function () {});
+            }
+            if (!opts || !opts.number || !opts.message) return vendorSend.apply(self, args);
+            call('GET', '/status', null, function (code, st) {
+                if (code !== 200 || !st || !st.use_ims) vendorSend.apply(self, args);
+                else if (Date.now() < tokenExpires) send();
+                else authorize();
+            });
+        };
         return true;
     }
     function updateStatus() {
